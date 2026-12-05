@@ -8,7 +8,7 @@
 const API_BASE = window.VOLTMAP_API_BASE ||
     (["localhost", "127.0.0.1"].includes(window.location.hostname)
         ? "http://localhost:5000"
-        : "https://ev-charging-station-01be.onrender.com");
+        : "https://ev-charging-station-0lbc.onrender.com");
 /* =========================================================
    GOOGLE SIGN-IN
    Replace with your OAuth 2.0 Client ID from
@@ -26,8 +26,12 @@ function isValidVehicleNumber(value) {
 }
 async function apiRequest(path, options = {}) {
     let response;
+    // Callers historically used both "/auth/..." and "/api/stations/...".
+    // Normalize at this one boundary so the deployed backend receives exactly
+    // one `/api` prefix for every API request.
+    const apiPath = path.startsWith("/api/") ? path : `/api${path.startsWith("/") ? path : `/${path}`}`;
     try {
-        response = await fetch(`${API_BASE}${path}`, {
+        response = await fetch(`${API_BASE}${apiPath}`, {
             headers: { "Content-Type": "application/json", ...(options.headers || {}) },
             ...options
         });

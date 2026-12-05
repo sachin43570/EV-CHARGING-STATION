@@ -93,8 +93,14 @@ const userSchema = new mongoose.Schema({
 userSchema.index({ email: 1, role: 1 }, { unique: true });
 const AppState = mongoose.model("AppState", appStateSchema);
 const User = mongoose.model("User", userSchema);
+const stationSchema = new mongoose.Schema({
+    id: { type: mongoose.Schema.Types.Mixed, required: true, unique: true }
+}, { strict: false, versionKey: false });
+const Station = mongoose.model("Station", stationSchema);
 let databaseCache = null;
 let databaseWriteQueue = Promise.resolve();
+let stationCache = null;
+let stationWriteQueue = Promise.resolve();
 
 // ==================================================
 // SEED DEMO STATIONS
@@ -274,6 +280,12 @@ app.use((req, res, next) => {
 // ==================================================
 
 function readJson(file) {
+    // Stations are cached after the initial Atlas load.  Keeping the existing
+    // synchronous helper means booking/payment code can keep its atomic
+    // read-modify-write flow while Atlas remains the persistent source.
+    if (file === STATIONS_FILE && stationCache) {
+        return JSON.parse(JSON.stringify(stationCache));
+    }
     try {
         return JSON.parse(fs.readFileSync(file, "utf8"));
     }
@@ -288,7 +300,38 @@ function writeJson(file, data) {
         persistDatabase(data);
         return;
     }
+    if (file === STATIONS_FILE && stationCache) {
+        persistStations(data);
+        return;
+    }
     fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
+}
+
+function persistStations(stations) {
+    const snapshot = Array.isArray(stations) ? JSON.parse(JSON.stringify(stations)) : [];
+    stationCache = snapshot;
+    stationWriteQueue = stationWriteQueue
+        .then(async () => {
+            // `replaceOne` preserves each station's flexible existing shape,
+            // while the delete removes only records no longer in the catalogue.
+            const ids = snapshot.map(station => station.id);
+            if (!ids.length) {
+                await Station.deleteMany({});
+                return;
+            }
+            await Station.bulkWrite(snapshot.map(station => ({
+                replaceOne: {
+                    filter: { id: station.id },
+                    replacement: station,
+                    upsert: true
+                }
+            })), { ordered: true });
+            await Station.deleteMany({ id: { $nin: ids } });
+        })
+        .catch(error => {
+            console.error("MongoDB station persistence failed:", error.message);
+        });
+    return stationWriteQueue;
 }
 
 function readDatabase() {
@@ -356,9 +399,10 @@ async function connectMongoDatabase() {
         maxPoolSize: 10
     });
 
-    const [storedState, storedUsers] = await Promise.all([
+    const [storedState, storedUsers, storedStations] = await Promise.all([
         AppState.findOne({ key: "voltmap" }).lean(),
-        User.find({}).lean()
+        User.find({}).lean(),
+        Station.find({}).lean()
     ]);
     const localBackup = normalizeDatabase(readJson(DATABASE_FILE));
     const users = storedUsers.length
@@ -366,6 +410,14 @@ async function connectMongoDatabase() {
         : localBackup.users;
     const applicationData = storedState?.payload || toStoredApplicationData(localBackup);
     databaseCache = normalizeDatabase({ ...applicationData, users });
+    const localStations = readJson(STATIONS_FILE);
+    stationCache = storedStations.map(({ _id, ...station }) => station);
+
+    // Import the checked-in starter catalogue only once. Subsequent reads and
+    // availability updates use Atlas, which is durable across Render deploys.
+    if (!stationCache.length) {
+        await persistStations(localStations);
+    }
 
     // First connection performs a one-time, idempotent import. The source
     // JSON remains untouched so it can be independently verified or restored.
