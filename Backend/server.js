@@ -7,15 +7,17 @@ const morgan = require("morgan");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const https = require("https");
 const { v4: uuid } = require("uuid");
 const bcrypt = require("bcryptjs");
+const mongoose = require("mongoose");
 const { Server } = require("socket.io");
 let Razorpay = null;
 try {
     Razorpay = require("razorpay");
 }
 catch (error) {
-    console.warn("Razorpay package not installed. Demo payments will still work.");
+    console.warn("Razorpay package not installed. Real payments will be unavailable.");
 }
 // FIX: added for Google Sign-In (verifies the ID token from the frontend)
 // and for emailing password-reset codes. Both are optional — if either
@@ -45,6 +47,11 @@ const app = express();
 const server = http.createServer(app);
 const PORT = process.env.PORT || 5000;
 const CLIENT_URL = process.env.CLIENT_URL || "*";
+const corsOrigins = (process.env.CORS_ORIGINS || CLIENT_URL)
+    .split(",")
+    .map(origin => origin.trim())
+    .filter(Boolean);
+const localPreviewOrigins = ["http://127.0.0.1:5500", "http://localhost:5500"];
 
 // ==================================================
 // FILE PATHS
@@ -66,6 +73,28 @@ if (!fs.existsSync(DATABASE_FILE)) {
 }
 if (!fs.existsSync(PAYMENT_INTENTS_FILE))
     fs.writeFileSync(PAYMENT_INTENTS_FILE, "[]");
+
+// MongoDB is the primary store for account and application data. The JSON
+// file remains in place as a non-destructive migration backup; it is never
+// changed after MongoDB is configured.
+const appStateSchema = new mongoose.Schema({
+    key: { type: String, required: true, unique: true },
+    payload: { type: mongoose.Schema.Types.Mixed, required: true }
+}, { versionKey: false });
+const userSchema = new mongoose.Schema({
+    id: { type: String, required: true, unique: true },
+    name: String,
+    email: { type: String, required: true, lowercase: true, trim: true },
+    role: { type: String, required: true, default: "user" },
+    provider: String,
+    passwordHash: String,
+    createdAt: String
+}, { strict: false, versionKey: false });
+userSchema.index({ email: 1, role: 1 }, { unique: true });
+const AppState = mongoose.model("AppState", appStateSchema);
+const User = mongoose.model("User", userSchema);
+let databaseCache = null;
+let databaseWriteQueue = Promise.resolve();
 
 // ==================================================
 // SEED DEMO STATIONS
@@ -96,6 +125,18 @@ try {
         fs.writeFileSync(STATIONS_FILE, JSON.stringify(DEMO_STATIONS, null, 2));
         console.log(`Seeded ${DEMO_STATIONS.length} demo stations into stations.json`);
     }
+    else {
+        // The original map catalogue uses numeric IDs 1–15. Some earlier data
+        // files contain only a separate stn-xxx catalogue, which made valid
+        // map bookings fail with "Station not found". Append only missing
+        // original IDs; never overwrite existing operator/availability data.
+        const existingIds = new Set(existingStations.map(station => normalizeStationId(station.id)));
+        const missingStations = DEMO_STATIONS.filter(station => !existingIds.has(normalizeStationId(station.id)));
+        if (missingStations.length) {
+            fs.writeFileSync(STATIONS_FILE, JSON.stringify([...existingStations, ...missingStations], null, 2));
+            console.log(`Added ${missingStations.length} missing VoltMap booking stations into stations.json`);
+        }
+    }
 }
 catch (error) {
     fs.writeFileSync(STATIONS_FILE, JSON.stringify(DEMO_STATIONS, null, 2));
@@ -106,8 +147,18 @@ catch (error) {
 // RAZORPAY INSTANCE
 
 // ==================================================
-const razorpay = Razorpay && process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET
-    ? new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET })
+function configuredEnvironmentValue(value) {
+    const normalized = String(value || "").trim();
+    return Boolean(normalized) && !/^(replace_with|your_|rzp_test_replace_me|username|password)/i.test(normalized);
+}
+const razorpayKeyId = configuredEnvironmentValue(process.env.RAZORPAY_KEY_ID)
+    ? process.env.RAZORPAY_KEY_ID.trim()
+    : "";
+const razorpayKeySecret = configuredEnvironmentValue(process.env.RAZORPAY_KEY_SECRET)
+    ? process.env.RAZORPAY_KEY_SECRET.trim()
+    : "";
+const razorpay = Razorpay && razorpayKeyId && razorpayKeySecret
+    ? new Razorpay({ key_id: razorpayKeyId, key_secret: razorpayKeySecret })
     : null;
 
 // ==================================================
@@ -125,14 +176,17 @@ const mailTransporter = nodemailer && process.env.SMTP_HOST && process.env.SMTP_
         host: process.env.SMTP_HOST,
         port: Number(process.env.SMTP_PORT) || 587,
         secure: Number(process.env.SMTP_PORT) === 465,
-        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000
     })
     : null;
 async function sendResetCodeEmail(email, code) {
     if (!mailTransporter) {
         // No SMTP configured — demo fallback so the flow still works end to end locally.
         console.log(`✉️  (DEMO — no SMTP configured) Password reset code for ${email}: ${code}`);
-        return false;
+        throw new Error("SMTP is not configured");
     }
     await mailTransporter.sendMail({
         from: process.env.SMTP_FROM || process.env.SMTP_USER,
@@ -144,13 +198,34 @@ async function sendResetCodeEmail(email, code) {
     return true;
 }
 
+const resetRequestAttempts = new Map();
+const RESET_CODE_TTL_MS = 10 * 60 * 1000;
+const RESET_CODE_MAX_ATTEMPTS = 5;
+const RESET_REQUEST_WINDOW_MS = 60 * 60 * 1000;
+const RESET_REQUEST_MAX = 5;
+
+function hashResetCode(email, code) {
+    const secret = process.env.RESET_CODE_SECRET;
+    if (!secret) throw new Error("RESET_CODE_SECRET is not configured");
+    return crypto.createHmac("sha256", secret).update(`${email}:${code}`).digest("hex");
+}
+
+function resetRequestAllowed(email) {
+    const now = Date.now();
+    const requests = (resetRequestAttempts.get(email) || []).filter(time => now - time < RESET_REQUEST_WINDOW_MS);
+    if (requests.length >= RESET_REQUEST_MAX) return false;
+    requests.push(now);
+    resetRequestAttempts.set(email, requests);
+    return true;
+}
+
 // ==================================================
 // SOCKET.IO
 
 // ==================================================
 const io = new Server(server, {
     cors: {
-        origin: CLIENT_URL === "*" ? true : CLIENT_URL,
+        origin: (origin, callback) => callback(null, !origin || corsOrigins.includes("*") || corsOrigins.includes(origin) || localPreviewOrigins.includes(origin)),
         methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     }
 });
@@ -162,7 +237,15 @@ const io = new Server(server, {
 
 app.use(helmet({ crossOriginResourcePolicy: false, contentSecurityPolicy: false }));
 
-app.use(cors({ origin: CLIENT_URL === "*" ? true : CLIENT_URL, methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] }));
+app.use(cors({
+    origin(origin, callback) {
+        if (!origin || corsOrigins.includes("*") || corsOrigins.includes(origin) || localPreviewOrigins.includes(origin)) {
+            return callback(null, true);
+        }
+        return callback(new Error("Origin not allowed by CORS"));
+    },
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+}));
 
 // Razorpay signs the exact request bytes. This route must be registered before
 // express.json(), otherwise the signature can never be verified reliably.
@@ -201,11 +284,21 @@ function readJson(file) {
 }
 
 function writeJson(file, data) {
+    if (file === DATABASE_FILE) {
+        persistDatabase(data);
+        return;
+    }
     fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
 }
 
 function readDatabase() {
-    const database = readJson(DATABASE_FILE);
+    if (!databaseCache) {
+        throw new Error("MongoDB is not ready");
+    }
+    return databaseCache;
+}
+
+function normalizeDatabase(database = {}) {
     return {
         users: Array.isArray(database.users) ? database.users : [],
         stationRatings: Array.isArray(database.stationRatings) ? database.stationRatings : [],
@@ -214,6 +307,73 @@ function readDatabase() {
         transactions: Array.isArray(database.transactions) ? database.transactions : [],
         resetCodes: Array.isArray(database.resetCodes) ? database.resetCodes : []
     };
+}
+
+function cloneDatabase(database) {
+    return JSON.parse(JSON.stringify(normalizeDatabase(database)));
+}
+
+function toStoredApplicationData(database) {
+    const { users, ...applicationData } = normalizeDatabase(database);
+    return applicationData;
+}
+
+function persistDatabase(database) {
+    const snapshot = cloneDatabase(database);
+    databaseCache = snapshot;
+    databaseWriteQueue = databaseWriteQueue
+        .then(async () => {
+            await AppState.updateOne(
+                { key: "voltmap" },
+                { $set: { payload: toStoredApplicationData(snapshot) } },
+                { upsert: true }
+            );
+            if (snapshot.users.length) {
+                await User.bulkWrite(snapshot.users.map(user => ({
+                    updateOne: {
+                        filter: { id: user.id },
+                        update: { $set: user },
+                        upsert: true
+                    }
+                })), { ordered: true });
+            }
+        })
+        .catch(error => {
+            // Do not log connection strings or user records.
+            console.error("MongoDB persistence failed:", error.message);
+        });
+    return databaseWriteQueue;
+}
+
+async function connectMongoDatabase() {
+    const uri = String(process.env.MONGODB_URI || "").trim();
+    if (!uri) {
+        throw new Error("MONGODB_URI is required. Add your Atlas connection string to Backend/.env.");
+    }
+    await mongoose.connect(uri, {
+        dbName: process.env.MONGODB_DB_NAME || undefined,
+        serverSelectionTimeoutMS: 10000,
+        maxPoolSize: 10
+    });
+
+    const [storedState, storedUsers] = await Promise.all([
+        AppState.findOne({ key: "voltmap" }).lean(),
+        User.find({}).lean()
+    ]);
+    const localBackup = normalizeDatabase(readJson(DATABASE_FILE));
+    const users = storedUsers.length
+        ? storedUsers.map(({ _id, ...user }) => user)
+        : localBackup.users;
+    const applicationData = storedState?.payload || toStoredApplicationData(localBackup);
+    databaseCache = normalizeDatabase({ ...applicationData, users });
+
+    // First connection performs a one-time, idempotent import. The source
+    // JSON remains untouched so it can be independently verified or restored.
+    if (!storedState || !storedUsers.length) {
+        await persistDatabase(databaseCache);
+        console.log(`MongoDB migration complete: ${databaseCache.users.length} user record(s) imported.`);
+    }
+    console.log("MongoDB connected.");
 }
 
 function normalizeStationId(value) {
@@ -382,8 +542,9 @@ function broadcastStations() {
 
 function requireAdmin(req, res, next) {
     const adminKey = process.env.ADMIN_KEY;
-    if (!adminKey)
-        return next();
+    if (!adminKey) {
+        return res.status(503).json({ success: false, message: "Admin API protection is not configured" });
+    }
     if (req.header("x-admin-key") !== adminKey) {
         return res.status(401).json({ success: false, message: "Admin key required" });
     }
@@ -400,6 +561,7 @@ app.get("/api/health", (req, res) => {
         success: true,
         service: "VoltMap API",
         status: "online",
+        database: mongoose.connection.readyState === 1 ? "mongodb" : "unavailable",
         razorpay: Boolean(razorpay),
         time: new Date().toISOString()
     });
@@ -530,30 +692,47 @@ app.post("/api/auth/forgot-password", async (req, res, next) => {
                 message: "A valid email is required"
             });
         }
+        if (!process.env.RESET_CODE_SECRET) {
+            return res.status(503).json({
+                success: false,
+                message: "Password reset is not configured on this server."
+            });
+        }
+        if (!resetRequestAllowed(email)) {
+            return res.status(429).json({
+                success: false,
+                message: "Too many reset requests. Please try again later."
+            });
+        }
         const database = readDatabase();
         const accountExists = database.users.some(u => u.email === email);
         // Always respond success either way so this can't be used to probe
         // which emails have accounts — but only actually generate/send a
         // code when the account exists.
         if (accountExists) {
-            const code = String(Math.floor(100000 + Math.random() * 900000));
-            const expiresAt = Date.now() + 10 * 60 * 1000;
+            const code = String(crypto.randomInt(100000, 1000000));
+            const expiresAt = Date.now() + RESET_CODE_TTL_MS;
             const filtered = database.resetCodes.filter(entry => entry.email !== email);
             filtered.push({
                 email,
-                code,
+                codeHash: hashResetCode(email, code),
                 verified: false,
+                attempts: 0,
                 expiresAt,
                 createdAt: new Date().toISOString()
             });
-            database.resetCodes = filtered;
-            writeJson(DATABASE_FILE, database);
             try {
                 await sendResetCodeEmail(email, code);
             }
             catch (mailError) {
                 console.error("Failed to send reset code email:", mailError.message);
+                return res.status(503).json({
+                    success: false,
+                    message: "Email delivery is unavailable. Check the server SMTP settings and try again."
+                });
             }
+            database.resetCodes = filtered;
+            await persistDatabase(database);
         }
         res.json({
             success: true,
@@ -570,38 +749,48 @@ app.post("/api/auth/forgot-password", async (req, res, next) => {
 
 // ==================================================
 
-app.post("/api/auth/verify-reset-code", (req, res) => {
-    const email = String(req.body.email || "").trim().toLowerCase();
-    const code = String(req.body.code || "").trim();
-    if (!email || !code) {
-        return res.status(400).json({
-            success: false,
-            message: "Email and code are required"
-        });
+app.post("/api/auth/verify-reset-code", async (req, res, next) => {
+    try {
+        const email = String(req.body.email || "").trim().toLowerCase();
+        const code = String(req.body.code || "").trim();
+        if (!email || !/^\d{6}$/.test(code)) {
+            return res.status(400).json({ success: false, message: "Enter the six-digit verification code." });
+        }
+        const database = readDatabase();
+        const index = database.resetCodes.findIndex(entry => entry.email === email);
+        const reset = database.resetCodes[index];
+        if (!reset || Date.now() > reset.expiresAt) {
+            if (index !== -1) {
+                database.resetCodes.splice(index, 1);
+                await persistDatabase(database);
+            }
+            return res.status(400).json({ success: false, message: "The code is incorrect or has expired." });
+        }
+        if (reset.verified) {
+            return res.status(400).json({ success: false, message: "This code has already been verified." });
+        }
+        if (reset.attempts >= RESET_CODE_MAX_ATTEMPTS) {
+            database.resetCodes.splice(index, 1);
+            await persistDatabase(database);
+            return res.status(429).json({ success: false, message: "Too many incorrect attempts. Request a new code." });
+        }
+        const expectedHash = hashResetCode(email, code);
+        const suppliedHash = String(reset.codeHash || "");
+        const matches = suppliedHash.length === expectedHash.length &&
+            crypto.timingSafeEqual(Buffer.from(suppliedHash), Buffer.from(expectedHash));
+        if (!matches) {
+            reset.attempts = Number(reset.attempts || 0) + 1;
+            await persistDatabase(database);
+            return res.status(400).json({ success: false, message: "The code is incorrect or has expired." });
+        }
+        reset.verified = true;
+        reset.verifiedAt = new Date().toISOString();
+        await persistDatabase(database);
+        res.json({ success: true, message: "Code verified" });
     }
-    const database = readDatabase();
-    const index = database.resetCodes.findIndex(entry => entry.email === email);
-    if (index === -1 ||
-        database.resetCodes[index].code !== code) {
-        return res.status(400).json({
-            success: false,
-            message: "The code is incorrect or has expired"
-        });
+    catch (error) {
+        next(error);
     }
-    if (Date.now() > database.resetCodes[index].expiresAt) {
-        database.resetCodes.splice(index, 1);
-        writeJson(DATABASE_FILE, database);
-        return res.status(400).json({
-            success: false,
-            message: "The code has expired. Request a new one."
-        });
-    }
-    database.resetCodes[index].verified = true;
-    writeJson(DATABASE_FILE, database);
-    res.json({
-        success: true,
-        message: "Code verified"
-    });
 });
 
 // ==================================================
@@ -630,7 +819,7 @@ app.post("/api/auth/reset-password", async (req, res, next) => {
         }
         if (Date.now() > database.resetCodes[codeIndex].expiresAt) {
             database.resetCodes.splice(codeIndex, 1);
-            writeJson(DATABASE_FILE, database);
+            await persistDatabase(database);
             return res.status(400).json({
                 success: false,
                 message: "The code has expired. Request a new one."
@@ -646,7 +835,7 @@ app.post("/api/auth/reset-password", async (req, res, next) => {
         database.users[userIndex].passwordHash =
             await bcrypt.hash(newPassword, 12);
         database.resetCodes.splice(codeIndex, 1);
-        writeJson(DATABASE_FILE, database);
+        await persistDatabase(database);
         res.json({
             success: true,
             message: "Password updated. You can now sign in with your new password."
@@ -986,12 +1175,73 @@ app.get("/api/admin/orders", requireAdmin, (req, res) => {
 
 // ==================================================
 
+// This key is intentionally returned only to the browser that renders the
+// Google Maps JavaScript SDK. It must be restricted to VoltMap's approved
+// HTTP referrers and Maps APIs in Google Cloud Console; never put it in Git.
+app.get("/api/maps/config", (req, res) => {
+    if (!process.env.GOOGLE_MAPS_API_KEY) {
+        return res.status(503).json({
+            success: false,
+            message: "Google Maps is not configured on this server"
+        });
+    }
+    res.json({ success: true, data: { apiKey: process.env.GOOGLE_MAPS_API_KEY } });
+});
+
 app.get("/api/stats", (req, res) => {
     const stations = readJson(STATIONS_FILE);
     res.json({
         success: true,
         data: getStats(stations)
     });
+});
+
+// Verified public charging-station discovery.  Open Charge Map owns the
+// records and coordinates; this server proxy keeps its API key out of the
+// browser. Results are deliberately not written into the bookable-stations
+// file, because availability/payment data is not supplied by that directory.
+const CITY_CENTERS = {
+    Delhi: [28.6139, 77.2090], Lucknow: [26.8467, 80.9462], Hyderabad: [17.3850, 78.4867],
+    Bhopal: [23.2599, 77.4126], Kanpur: [26.4499, 80.3319], Noida: [28.5355, 77.3910],
+    Bengaluru: [12.9716, 77.5946], Mumbai: [19.0760, 72.8777], Chennai: [13.0827, 80.2707],
+    Pune: [18.5204, 73.8567], Kolkata: [22.5726, 88.3639], Ahmedabad: [23.0225, 72.5714],
+    Jaipur: [26.9124, 75.7873], Chandigarh: [30.7333, 76.7794], Nagpur: [21.1458, 79.0882]
+};
+const discoveryCache = new Map();
+function fetchJson(url) {
+    return new Promise((resolve, reject) => {
+        https.get(url, { headers: { "User-Agent": "VoltMap/1.0" } }, response => {
+            let body = "";
+            response.on("data", chunk => { body += chunk; });
+            response.on("end", () => {
+                if (response.statusCode < 200 || response.statusCode >= 300) return reject(new Error(`Directory request failed (${response.statusCode})`));
+                try { resolve(JSON.parse(body)); } catch { reject(new Error("Directory returned invalid JSON")); }
+            });
+        }).on("error", reject);
+    });
+}
+app.get("/api/stations/discover", async (req, res) => {
+    const city = String(req.query.city || "").trim();
+    const center = CITY_CENTERS[city];
+    if (!center) return res.status(400).json({ success: false, message: "A supported Indian city is required" });
+    if (!process.env.OPENCHARGEMAP_API_KEY) return res.status(503).json({ success: false, message: "Open Charge Map is not configured" });
+    const cached = discoveryCache.get(city);
+    if (cached && Date.now() - cached.createdAt < 60 * 60 * 1000) return res.json({ success: true, source: "Open Charge Map", data: cached.data });
+    try {
+        const query = new URLSearchParams({ output: "json", countrycode: "IN", latitude: String(center[0]), longitude: String(center[1]), distance: "60", distanceunit: "KM", maxresults: "50", key: process.env.OPENCHARGEMAP_API_KEY });
+        const records = await fetchJson(`https://api.openchargemap.io/v3/poi/?${query}`);
+        const data = records.filter(record => Number.isFinite(Number(record?.AddressInfo?.Latitude)) && Number.isFinite(Number(record?.AddressInfo?.Longitude))).map(record => ({
+            id: `ocm-${record.ID}`, name: record.AddressInfo.Title || "EV charging station",
+            address: [record.AddressInfo.AddressLine1, record.AddressInfo.Town, record.AddressInfo.StateOrProvince, record.AddressInfo.Postcode].filter(Boolean).join(", "),
+            city, lat: Number(record.AddressInfo.Latitude), lng: Number(record.AddressInfo.Longitude),
+            operator: record.OperatorInfo?.Title || "Operator unverified", connectors: (record.Connections || []).map(connection => connection.ConnectionType?.Title).filter(Boolean),
+            power: Math.max(0, ...(record.Connections || []).map(connection => Number(connection.PowerKW) || 0)),
+            operationalStatus: record.StatusType?.Title || "Unverified", available: 0, total: 0,
+            availabilityUnverified: true, source: "Open Charge Map"
+        }));
+        discoveryCache.set(city, { createdAt: Date.now(), data });
+        res.json({ success: true, source: "Open Charge Map", data });
+    } catch (error) { res.status(502).json({ success: false, message: "Verified station directory is unavailable" }); }
 });
 
 // ==================================================
@@ -1155,6 +1405,15 @@ app.get("/api/stations/nearby/search", (req, res) => {
 app.post("/api/bookings", (req, res, next) => {
     try {
         const { stationId, name, userEmail, vehicleNumber, vehicleModel, date, time, durationMinutes = 30, paymentMethod = "", amount = 0, bookingId, paymentStatus, razorpayOrderId, razorpayPaymentId } = req.body;
+        // A paid booking must only be created by /payments/verify after
+        // Razorpay's signature and payment state have both been confirmed.
+        // This closes the old client-side "demo payment" bypass.
+        if (paymentMethod || razorpayOrderId || razorpayPaymentId) {
+            return res.status(403).json({
+                success: false,
+                message: "Create paid bookings through the Razorpay payment flow."
+            });
+        }
         if (!stationId ||
             !name ||
             !vehicleNumber ||
@@ -1584,8 +1843,7 @@ app.post("/api/payments/create-order", async (req, res, next) => {
                 currency: razorpayOrder.currency,
                 status: razorpayOrder.status,
                 receipt: razorpayOrder.receipt,
-                keyId: process.env
-                    .RAZORPAY_KEY_ID
+                keyId: razorpayKeyId
             }
         });
     }
@@ -1599,7 +1857,7 @@ app.post("/api/payments/create-order", async (req, res, next) => {
 
 // ==================================================
 
-app.post("/api/payments/verify", (req, res, next) => {
+app.post("/api/payments/verify", async (req, res, next) => {
     try {
         if (!razorpay) {
             return res.status(503).json({
@@ -1618,8 +1876,7 @@ app.post("/api/payments/verify", (req, res, next) => {
         }
         const signatureBody = `${razorpayOrderId}|${razorpayPaymentId}`;
         const expectedSignature = crypto
-            .createHmac("sha256", process.env
-            .RAZORPAY_KEY_SECRET)
+            .createHmac("sha256", razorpayKeySecret)
             .update(signatureBody)
             .digest("hex");
         const expectedBuffer = Buffer.from(expectedSignature, "utf8");
@@ -1638,6 +1895,37 @@ app.post("/api/payments/verify", (req, res, next) => {
             return res.status(400).json({
                 success: false,
                 message: "Payment order was not created by this server"
+            });
+        }
+        // The checkout callback is signed, but confirm the payment against
+        // Razorpay as well before reserving a real charging slot. This also
+        // prevents an order from being associated with a different payment
+        // or amount when a client is tampered with.
+        let razorpayPayment;
+        try {
+            razorpayPayment = await razorpay.payments.fetch(razorpayPaymentId);
+            if (razorpayPayment.status === "authorized") {
+                razorpayPayment = await razorpay.payments.capture(
+                    razorpayPaymentId,
+                    Math.round(Number(intent.amount) * 100),
+                    "INR"
+                );
+            }
+        }
+        catch (paymentError) {
+            console.error("Unable to confirm Razorpay payment:", paymentError.message);
+            return res.status(502).json({
+                success: false,
+                message: "Unable to confirm the payment with Razorpay. Please wait and check your bookings before trying again."
+            });
+        }
+        if (razorpayPayment.order_id !== razorpayOrderId ||
+            Number(razorpayPayment.amount) !== Math.round(Number(intent.amount) * 100) ||
+            String(razorpayPayment.currency || "").toUpperCase() !== "INR" ||
+            razorpayPayment.status !== "captured") {
+            return res.status(400).json({
+                success: false,
+                message: "Razorpay did not confirm a captured payment for this booking"
             });
         }
         const { stationId, name, userEmail, vehicleNumber, date, time } = intent;
@@ -1733,7 +2021,7 @@ app.post("/api/payments/verify", (req, res, next) => {
         const transaction = createTransaction(database, booking, { razorpayOrderId, razorpayPaymentId });
         orderRecord.transaction = transaction;
         database.orders.unshift(orderRecord);
-        writeJson(DATABASE_FILE, database);
+        await persistDatabase(database);
         io.emit("payment:successful", {
             bookingId,
             booking
@@ -1757,41 +2045,9 @@ app.post("/api/payments/verify", (req, res, next) => {
 // ==================================================
 
 app.post("/api/payment/demo", (req, res) => {
-    const { amount, paymentMethod, userEmail } = req.body;
-    const validMethods = [
-        "QR",
-        "UPI",
-        "CARD"
-    ];
-    const method = String(paymentMethod || "").toUpperCase();
-    if (!validMethods.includes(method)) {
-        return res.status(400).json({
-            success: false,
-            message: "Payment method must be QR, UPI or CARD"
-        });
-    }
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) ||
-        numericAmount <= 0) {
-        return res.status(400).json({
-            success: false,
-            message: "Valid payment amount is required"
-        });
-    }
-    res.json({
-        success: true,
-        message: "Demo payment approved",
-        data: {
-            paymentId: `DEMO-${uuid()
-                .slice(0, 10)
-                .toUpperCase()}`,
-            paymentMethod: method,
-            amount: numericAmount,
-            userEmail: String(userEmail || "")
-                .trim()
-                .toLowerCase(),
-            status: "Paid"
-        }
+    return res.status(410).json({
+        success: false,
+        message: "Demo payments are disabled. Use the Razorpay checkout flow."
     });
 });
 
@@ -1799,9 +2055,7 @@ app.get("/api/payment/status", (req, res) => {
     res.json({
         success: true,
         razorpayConfigured: Boolean(razorpay),
-        keyId: process.env
-            .RAZORPAY_KEY_ID ||
-            null
+        keyId: razorpayKeyId || null
     });
 });
 
@@ -1890,7 +2144,10 @@ app.use((err, req, res, next) => {
 
 // ==================================================
 
-server.listen(PORT, "0.0.0.0", () => {
+async function startServer() {
+    try {
+        await connectMongoDatabase();
+        server.listen(PORT, "0.0.0.0", () => {
     console.log("");
     console.log("========================================");
     console.log("       ⚡ VOLTMAP BACKEND SERVER");
@@ -1901,5 +2158,13 @@ server.listen(PORT, "0.0.0.0", () => {
     console.log(`💳 Razorpay: ${razorpay ? "CONFIGURED" : "NOT CONFIGURED"}`);
     console.log("🔌 Socket.IO: ENABLED");
     console.log("========================================");
-    console.log("");
-});
+            console.log("");
+        });
+    }
+    catch (error) {
+        console.error("MongoDB startup failed:", error.message);
+        process.exit(1);
+    }
+}
+
+startServer();

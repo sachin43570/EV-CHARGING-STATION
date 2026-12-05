@@ -2,13 +2,19 @@
    VOLTMAP — SMART EV CHARGING PLATFORM
    Frontend version
    ========================================================= */
-const API_BASE = "https://ev-charging-station-0lbc.onrender.com";
+// Use the local API during development and the same origin in production
+// (the Express server serves this frontend). A separately hosted frontend
+// can set window.VOLTMAP_API_BASE before this file loads.
+const API_BASE = window.VOLTMAP_API_BASE ||
+    (["localhost", "127.0.0.1"].includes(window.location.hostname)
+        ? "http://localhost:5000"
+        : "");
 /* =========================================================
    GOOGLE SIGN-IN
    Replace with your OAuth 2.0 Client ID from
    https://console.cloud.google.com/apis/credentials
    ========================================================= */
-const GOOGLE_CLIENT_ID = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com";
+const GOOGLE_CLIENT_ID = "456288208211-18mshnub6ror7bl5k0bev30ksadla7rr.apps.googleusercontent.com";
 // FIX: vehicle number was only ever checked for "not empty", so junk like
 // "x" or "123" could reach payment. This mirrors the same pattern added to
 // server.js so the user gets immediate feedback instead of a late 400 from
@@ -19,10 +25,15 @@ function isValidVehicleNumber(value) {
     return VEHICLE_NUMBER_PATTERN.test(String(value || "").trim().toUpperCase());
 }
 async function apiRequest(path, options = {}) {
-    const response = await fetch(`${API_BASE}${path}`, {
-        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-        ...options
-    });
+    let response;
+    try {
+        response = await fetch(`${API_BASE}${path}`, {
+            headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+            ...options
+        });
+    } catch (error) {
+        throw new Error("Cannot reach the VoltMap service. Check your connection and try again.");
+    }
     let payload = null;
     try {
         payload = await response.json();
@@ -72,12 +83,25 @@ let map;
 let markers = {};
 let savedPlaceMarkers = {};
 let userLocation = null;
+let userLocationMarker = null;
+let userLocationCircle = null;
+let mapInfoWindow = null;
+// Dynamic discovery is intentionally capped at the requested 25 km radius.
+let nearbyRadiusKm = 25;
+let discoveredPlaceMarkers = {};
+let discoveredPlaces = [];
+let isPlacesSearching = false;
+let lastPlacesSearchCenter = null;
+let placesSearchTimer = null;
+let nearbySearchRequestId = 0;
+let citySearchRequestId = 0;
 let selectedChargerType = "all";
 let currentUser = null;
-let selectedPaymentMethod = "qr";
+// Razorpay Checkout presents UPI, cards, net-banking and wallets without
+// collecting sensitive payment details in this application.
+let selectedPaymentMethod = "razorpay";
 let bookingDraft = {};
 let currentPaymentAmount = 0;
-const INDIA_BOUNDS = L.latLngBounds([[6.4, 68.0], [37.6, 97.6]]);
 /* =========================================================
    DOM
    ========================================================= */
@@ -109,8 +133,10 @@ function persistFavorites() {
    ========================================================= */
 document.addEventListener("DOMContentLoaded", () => {
     loadFavorites();
-    try { initializeMap(); }
-    catch (mapError) { console.error("Map failed to initialize:", mapError); }
+    initializeMap().catch(mapError => {
+        console.error("Map failed to initialize:", mapError);
+        showToast("Map unavailable", mapError.message || "Google Maps could not be loaded.");
+    });
     try { renderStations(); }
     catch (renderError) { console.error("Station list failed to render:", renderError); }
     try { setupEvents(); }
@@ -202,18 +228,18 @@ function renderMarkers() {
    ========================================================= */
 function renderStations() {
     stationList.innerHTML = "";
-    if (filteredStations.length === 0) {
+    if (filteredStations.length === 0 && discoveredPlaces.length === 0) {
         stationList.innerHTML = `
             <div style="padding:40px 20px;text-align:center;">
                 <div style="width:55px;height:55px;display:grid;place-items:center;margin:auto;
                     border-radius:15px;background:var(--card);color:var(--muted);font-size:20px;">
                     <i class="fa-solid fa-plug-circle-xmark"></i>
                 </div>
-                <h3 style="font-family:var(--font-display);font-size:15px;margin:15px 0 7px;">No chargers found</h3>
+                <h3 style="font-family:var(--font-display);font-size:15px;margin:15px 0 7px;">${isPlacesSearching ? "Searching charging stations" : "No chargers found"}</h3>
                 <p style="color:var(--muted);font-size:10px;line-height:1.6;">
-                    Try changing your filters or searching another location.
+                    ${isPlacesSearching ? "Checking Google Places around the selected location." : "No charging stations were returned for this area. Try a wider radius."}
                 </p>
-                <button class="btn-primary" onclick="resetFilters()">Reset filters</button>
+                ${isPlacesSearching ? "" : '<button class="btn-primary" onclick="resetFilters()">Reset filters</button>'}
             </div>
         `;
         updateStats();
@@ -288,6 +314,7 @@ function renderStations() {
         });
         stationList.appendChild(card);
     });
+    renderDiscoveredPlaceCards();
     updateStats();
     renderMarkers();
 }
@@ -341,12 +368,24 @@ function openStation(id) {
                 color:var(--muted);font-size:10px;line-height:1.8;">
                 <div><strong style="color:var(--text)">Status:</strong> ${station.open ? "Open 24/7" : "Closed"}</div>
                 <div><strong style="color:var(--text)">Connector:</strong> ${station.connector}</div>
+                <div><strong style="color:var(--text)">City:</strong> ${station.city || "Unverified"}</div>
+                <div><strong style="color:var(--text)">Coordinates:</strong> ${Number(station.lat).toFixed(6)}, ${Number(station.lng).toFixed(6)}</div>
+                ${station.availabilityUnverified ? `<div><strong style="color:var(--text)">Availability:</strong> Unverified (directory listing)</div>` : ""}
+                ${station.operationalStatus ? `<div><strong style="color:var(--text)">Directory status:</strong> ${station.operationalStatus}</div>` : ""}
                 <div><strong style="color:var(--text)">Last updated:</strong> Just now</div>
             </div>
         </div>
         <div class="drawer-section">
             <h4>Travel & waiting time</h4>
             ${createTravelDetails(station)}
+        </div>
+        <div class="drawer-section" id="routeControls" style="display:none">
+            <h4>Navigation</h4>
+            <div style="display:flex;gap:8px;margin-bottom:10px;">
+                <button type="button" class="btn-secondary active" data-route-mode="fastest" onclick="renderRoute('${station.id}', 'fastest')">Fastest route</button>
+                <button type="button" class="btn-secondary" data-route-mode="shortest" onclick="renderRoute('${station.id}', 'shortest')">Shortest route</button>
+            </div>
+            <div id="routeDirections" style="font-size:11px;line-height:1.55;color:var(--muted)"></div>
         </div>
         <div class="drawer-section">
             <h4>Rate this station</h4>
@@ -364,6 +403,9 @@ function openStation(id) {
             <button type="button" class="btn-secondary drawer-directions" data-station-id="${station.id}">
                 <i class="fa-solid fa-route"></i> Directions
             </button>
+            <button type="button" class="btn-secondary drawer-live-navigation" data-station-id="${station.id}">
+                <i class="fa-solid fa-diamond-turn-right"></i> Navigate with Google Maps 📍
+            </button>
             <button type="button" class="btn-primary drawer-book" data-station-id="${station.id}"
                 ${station.available === 0 ? "disabled" : ""}>
                 <i class="fa-regular fa-calendar"></i> Book charger
@@ -371,12 +413,14 @@ function openStation(id) {
         </div>
     `;
     stationDetails.querySelector(".drawer-directions")?.addEventListener("click", () => getDirections(station.id));
+    stationDetails.querySelector(".drawer-live-navigation")?.addEventListener("click", () => openGoogleNavigation(station.id));
     stationDetails.querySelector(".drawer-book")?.addEventListener("click", () => startBooking(station.id));
     stationDrawer.classList.add("open");
     drawerOverlay.classList.add("open");
     if (markers[id]) {
-        map.setView([station.lat, station.lng], 15, { animate: true });
-        markers[id].openPopup();
+        map.panTo({ lat: Number(station.lat), lng: Number(station.lng) });
+        map.setZoom(15);
+        google.maps.event.trigger(markers[id], "click");
     }
     highlightCard(id);
 }
@@ -791,7 +835,7 @@ function renderPayment() {
     }
     paymentContent.innerHTML = `
         <h2 class="booking-title">Complete payment</h2>
-        <p class="booking-subtitle">Choose your preferred payment method.</p>
+        <p class="booking-subtitle">Pay securely with Razorpay.</p>
         <div class="payment-total" style="display:flex;justify-content:space-between;gap:15px;align-items:center;
             padding:15px;margin-bottom:16px;background:var(--card);border:1px solid var(--border);border-radius:12px;">
             <span>
@@ -803,39 +847,19 @@ function renderPayment() {
             </span>
             <strong style="font-size:20px;">₹${amount}</strong>
         </div>
-        <div class="payment-methods">
-            <button type="button" class="payment-method ${selectedPaymentMethod === "qr" ? "active" : ""}" data-payment-method="qr">
-                <i class="fa-solid fa-qrcode"></i> QR / UPI
-            </button>
-            <button type="button" class="payment-method ${selectedPaymentMethod === "upi" ? "active" : ""}" data-payment-method="upi">
-                <i class="fa-solid fa-mobile-screen"></i> UPI ID
-            </button>
-            <button type="button" class="payment-method ${selectedPaymentMethod === "card" ? "active" : ""}" data-payment-method="card">
-                <i class="fa-regular fa-credit-card"></i> Card
-            </button>
-            <button type="button" class="payment-method ${selectedPaymentMethod === "razorpay" ? "active" : ""}" data-payment-method="razorpay">
-                <i class="fa-solid fa-wallet"></i> Razorpay
-            </button>
-        </div>
         <div class="payment-method-content" style="margin-top:18px;">
             ${createPaymentMethodContent(amount)}
         </div>
         <p class="payment-note">
-            Demo payment is available immediately.
-            Razorpay requires the backend payment routes and Razorpay credentials.
+            Razorpay securely offers UPI, cards, net banking and wallets. Your payment details are never entered or stored on VoltMap.
         </p>
         <button type="button" class="btn-primary full-btn" id="payButton">
-            ${selectedPaymentMethod === "razorpay"
-                ? `<i class="fa-solid fa-credit-card"></i> Pay ₹${amount} with Razorpay`
-                : `<i class="fa-solid fa-lock"></i> Pay ₹${amount} & reserve`}
+            <i class="fa-solid fa-credit-card"></i> Pay ₹${amount} with Razorpay
         </button>
         <button type="button" class="btn-secondary full-btn" id="backToBookingPayment" style="margin-top:10px;">
             <i class="fa-solid fa-arrow-left"></i> Back to booking
         </button>
     `;
-    paymentContent.querySelectorAll("[data-payment-method]").forEach(button => {
-        button.addEventListener("click", () => selectPaymentMethod(button.dataset.paymentMethod));
-    });
     paymentContent.querySelector("#payButton")?.addEventListener("click", processPayment);
     paymentContent.querySelector("#backToBookingPayment")?.addEventListener("click", () => {
         document.getElementById("paymentModal")?.classList.remove("open");
@@ -923,6 +947,9 @@ function selectPaymentMethod(method) {
    PROCESS PAYMENT
    ========================================================= */
 async function processPayment() {
+    // Do not handle raw card/UPI details or confirm an unverified QR payment
+    // in the browser. Razorpay Checkout is the sole payment authority.
+    selectedPaymentMethod = "razorpay";
     if (!selectedStation) {
         showToast("Booking error", "Please select a charging station.");
         return;
@@ -1032,7 +1059,7 @@ async function processRazorpayPayment() {
     }
     try {
         const Razorpay = await loadRazorpayScript();
-        const response = await apiRequest("/payments/create-order", {
+        const response = await apiRequest("/api/payments/create-order", {
             method: "POST",
             body: JSON.stringify({
                 stationId: selectedStation.id, name: currentUser.name, userEmail: currentUser.email,
@@ -1081,7 +1108,7 @@ async function processRazorpayPayment() {
 }
 async function verifyRazorpayPayment(paymentResponse, amount) {
     try {
-        const verification = await apiRequest("/payments/verify", {
+        const verification = await apiRequest("/api/payments/verify", {
             method: "POST",
             body: JSON.stringify({
                 razorpayOrderId: paymentResponse.razorpay_order_id,
@@ -1197,14 +1224,27 @@ function escapeHtmlSafe(value) {
 searchInput.addEventListener("input", debounce(() => applySearch(), 250));
 function applySearch() {
     const query = searchInput.value.trim().toLowerCase();
-    filteredStations = stations.filter(station =>
+    if (!query) {
+        filteredStations = [...stations];
+        renderStations();
+        renderSearchSuggestions(query);
+        return;
+    }
+    const matches = stations.filter(station =>
         station.name.toLowerCase().includes(query) ||
         station.address.toLowerCase().includes(query) ||
         station.operator.toLowerCase().includes(query) ||
         station.connector.toLowerCase().includes(query)
     );
-    renderStations();
-    renderSearchSuggestions(query);
+    // Do not empty the station list for a city/locality. Google Autocomplete
+    // owns location discovery; this legacy list only suggests VoltMap stations.
+    if (matches.length) {
+        filteredStations = matches;
+        renderStations();
+        renderSearchSuggestions(query);
+    } else {
+        document.getElementById("searchSuggestions").classList.remove("open");
+    }
 }
 function renderSearchSuggestions(query) {
     const suggestionBox = document.getElementById("searchSuggestions");
@@ -1218,15 +1258,11 @@ function renderSearchSuggestions(query) {
             .some(value => value.toLowerCase().includes(query))
     ).slice(0, 5);
     if (!matches.length) {
-        suggestionBox.innerHTML = `
-            <div class="suggestion-item">
-                <i class="fa-solid fa-location-dot"></i>
-                <span>
-                    <strong>No charging locations found</strong>
-                    <small>Try another area or station name.</small>
-                </span>
-            </div>
-        `;
+        // This list covers only VoltMap's bookable stations. Do not present a
+        // local-list miss as a city-search failure; Google resolves cities.
+        suggestionBox.classList.remove("open");
+        suggestionBox.innerHTML = "";
+        return;
     } else {
         suggestionBox.innerHTML = matches.map(station => `
             <button class="suggestion-item" onclick="selectSearchSuggestion(${station.id})">
@@ -1373,8 +1409,8 @@ function locateUser() {
         () => showToast("Location unavailable", "Please allow location access.")
     );
 }
-document.getElementById("locationBtn").addEventListener("click", locateUser);
-document.getElementById("mapLocationBtn").addEventListener("click", locateUser);
+document.getElementById("locationBtn").addEventListener("click", () => locateUser());
+document.getElementById("mapLocationBtn").addEventListener("click", () => locateUser());
 /* =========================================================
    DIRECTIONS
    ========================================================= */
@@ -1494,6 +1530,51 @@ function renderSavedPlaces() {
         savedPlaceMarkers[type] = marker;
     });
 }
+
+function selectSearchLocation(location, label) {
+    userLocation = location;
+    updateStationDistances(location);
+    beginNearbySearch(location);
+    const radius = nearbyRadiusKm || 25;
+    filteredStations = stations
+        .filter(station => Number.isFinite(Number(station.lat)) && Number.isFinite(Number(station.lng)))
+        .filter(station => station.distance <= radius)
+        .sort((a, b) => a.distance - b.distance);
+    document.getElementById("searchSuggestions").classList.remove("open");
+    map.panTo(location);
+    map.setZoom(13);
+    renderStations();
+    scheduleNearbyPlaceSearch(location);
+    showToast("Searching near location", `Finding EV charging stations around ${label || "the selected area"}.`);
+}
+
+function renderDiscoveredPlaceCards() {
+    discoveredPlaces.sort((a, b) => a.distance - b.distance).forEach(place => {
+        const card = document.createElement("div");
+        card.className = "station-card google-place-card";
+        card.innerHTML = `
+            <div class="station-top">
+                <div>
+                    <div class="station-name">${escapeHtmlSafe(place.name)}</div>
+                    <div class="station-address">${escapeHtmlSafe(place.address)}</div>
+                </div>
+                <div class="status" style="color:#5b9cff"><span class="status-dot" style="background:#5b9cff"></span> GOOGLE</div>
+            </div>
+            <div class="station-info-row">
+                <span class="info-pill">${place.distance} km away</span>
+                ${place.businessStatus ? `<span class="info-pill">${escapeHtmlSafe(place.businessStatus)}</span>` : ""}
+            </div>
+            <div class="station-bottom">
+                <small style="color:var(--muted)">External Google Maps listing</small>
+                ${place.googleMapsURI ? `<a class="book-btn" target="_blank" rel="noopener" href="${escapeAttribute(place.googleMapsURI)}">Directions</a>` : ""}
+            </div>`;
+        card.addEventListener("click", () => {
+            const marker = discoveredPlaceMarkers[place.id];
+            if (marker) google.maps.event.trigger(marker, "click");
+        });
+        stationList.appendChild(card);
+    });
+}
 /* =========================================================
    FULLSCREEN
    ========================================================= */
@@ -1578,8 +1659,9 @@ function simulateLiveUpdates() {
    STATISTICS
    ========================================================= */
 function updateStats() {
-    stationCount.textContent = filteredStations.length;
-    mapStationCount.textContent = filteredStations.length;
+    const visibleCount = filteredStations.length + discoveredPlaces.length;
+    stationCount.textContent = visibleCount;
+    mapStationCount.textContent = visibleCount;
 }
 /* =========================================================
    HIGHLIGHT CARD
@@ -2226,13 +2308,11 @@ async function sendResetCode(email) {
         await apiRequest("/auth/forgot-password", { method: "POST", body: JSON.stringify({ email }) });
         showToast("Code sent", `A verification code was sent to ${email}.`);
     } catch (backendError) {
-        // Demo/offline fallback so the flow can still be tested without a live email backend.
-        const demoCode = Math.floor(100000 + Math.random() * 900000).toString();
-        const pending = JSON.parse(localStorage.getItem("voltmap-reset-codes") || "{}");
-        pending[email] = { code: demoCode, expires: Date.now() + 10 * 60 * 1000 };
-        localStorage.setItem("voltmap-reset-codes", JSON.stringify(pending));
-        console.warn("Email service unavailable — demo reset code:", demoCode);
-        showToast("Demo mode (no backend)", `Email service unavailable. Demo code: ${demoCode}`);
+        const errorEl = document.querySelector("#resetPasswordError");
+        const message = backendError?.message || "Unable to send the verification email. Please try again.";
+        if (errorEl) errorEl.textContent = message;
+        showToast("Email not sent", message);
+        return;
     }
     renderResetPasswordStep("code");
 }
@@ -2247,16 +2327,9 @@ async function verifyResetCode(code) {
         return;
     } catch (backendError) {
         // Demo/offline fallback — verify against the locally generated code.
-        const pending = JSON.parse(localStorage.getItem("voltmap-reset-codes") || "{}");
-        const entry = pending[resetPasswordDraft.email];
-        if (entry && entry.code === code && Date.now() < entry.expires) {
-            resetPasswordDraft.codeVerified = true;
-            renderResetPasswordStep("newPassword");
-        } else {
-            const modal = document.getElementById("resetPasswordModal");
-            const errorEl = modal?.querySelector("#resetPasswordError");
-            if (errorEl) errorEl.textContent = "That code is incorrect or has expired.";
-        }
+        const modal = document.getElementById("resetPasswordModal");
+        const errorEl = modal?.querySelector("#resetPasswordError");
+        if (errorEl) errorEl.textContent = backendError?.message || "Unable to verify the code. Try again.";
     }
 }
 async function submitNewPassword(newPassword, confirmPassword) {
@@ -2281,16 +2354,9 @@ async function submitNewPassword(newPassword, confirmPassword) {
         });
     } catch (backendError) {
         // Demo/offline fallback — update the locally stored offline account, if any.
-        const accounts = JSON.parse(localStorage.getItem("voltmap-accounts") || "[]");
-        const account = accounts.find(item => item.email === resetPasswordDraft.email);
-        if (account) {
-            account.password = newPassword;
-            localStorage.setItem("voltmap-accounts", JSON.stringify(accounts));
-        }
+        if (errorEl) errorEl.textContent = backendError?.message || "Unable to reset the password. Try again.";
+        return;
     }
-    const pending = JSON.parse(localStorage.getItem("voltmap-reset-codes") || "{}");
-    delete pending[resetPasswordDraft.email];
-    localStorage.setItem("voltmap-reset-codes", JSON.stringify(pending));
     renderResetPasswordStep("done");
     showToast("Password updated", "You can now sign in with your new password.");
 }
@@ -2492,3 +2558,410 @@ try {
 } catch {
     // Socket remains optional for local frontend operation.
 }
+
+/* Google Maps implementation replacing the legacy Leaflet map above. */
+async function initializeMap() {
+    const apiKey = await getGoogleMapsKey();
+    await loadGoogleMaps(apiKey);
+    map = new google.maps.Map(document.getElementById("map"), {
+        center: { lat: 12.9716, lng: 77.5946 }, zoom: 11, minZoom: 5, maxZoom: 20,
+        fullscreenControl: false, streetViewControl: false, mapTypeControl: false, styles: googleMapStyle()
+    });
+    mapInfoWindow = new google.maps.InfoWindow();
+    setupPlaceSearch();
+    document.getElementById("nearbyRadius")?.addEventListener("change", event => {
+        // "All" remains available for the existing local station list, but
+        // live Google Places discovery never exceeds 25 km.
+        nearbyRadiusKm = Number(event.target.value);
+        beginNearbySearch(userLocation || map.getCenter().toJSON());
+        applyNearbyRadius();
+        scheduleNearbyPlaceSearch();
+    });
+    renderMarkers(); renderSavedPlaces(); locateUser(true);
+    google.maps.event.addListener(map, "idle", scheduleNearbyPlaceSearch);
+    scheduleNearbyPlaceSearch();
+}
+async function getGoogleMapsKey() {
+    const localPreview = ["127.0.0.1", "localhost"].includes(window.location.hostname);
+    const response = await fetch(localPreview ? "http://localhost:5000/api/maps/config" : `${API_BASE}/api/maps/config`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload?.data?.apiKey) throw new Error(payload.message || "Google Maps is not configured. Start the backend after setting GOOGLE_MAPS_API_KEY.");
+    return payload.data.apiKey;
+}
+function loadGoogleMaps(apiKey) {
+    if (window.google?.maps) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&libraries=places&v=weekly`;
+        script.async = true; script.defer = true; script.onload = resolve;
+        script.onerror = () => reject(new Error("Google Maps JavaScript API could not be loaded."));
+        document.head.appendChild(script);
+    });
+}
+function googleMapStyle() {
+    if (document.body.classList.contains("light")) return [];
+    return [
+        { elementType: "geometry", stylers: [{ color: "#101820" }] },
+        { elementType: "labels.text.fill", stylers: [{ color: "#a7b7c6" }] },
+        { elementType: "labels.text.stroke", stylers: [{ color: "#101820" }] },
+        { featureType: "poi", stylers: [{ visibility: "off" }] },
+        { featureType: "road", elementType: "geometry", stylers: [{ color: "#1c2a35" }] },
+        { featureType: "water", elementType: "geometry", stylers: [{ color: "#0b2530" }] }
+    ];
+}
+function updateMapTheme() { if (map) map.setOptions({ styles: googleMapStyle() }); }
+function stationMarkerIcon(station) {
+    let color = "#00e5a0";
+    if (station.available === 0) color = "#ff5c5c";
+    else if (station.available <= 2) color = "#ffb020";
+    return { path: google.maps.SymbolPath.CIRCLE, fillColor: color, fillOpacity: 1,
+        strokeColor: document.body.classList.contains("light") ? "#ffffff" : "#071018", strokeWeight: 3, scale: 11 };
+}
+function renderMarkers() {
+    if (!map) return;
+    Object.values(markers).forEach(marker => marker.setMap(null)); markers = {};
+    filteredStations.filter(s => Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)))
+        .filter(s => !nearbyRadiusKm || !userLocation || s.distance <= nearbyRadiusKm).forEach(station => {
+            const marker = new google.maps.Marker({ position: { lat: Number(station.lat), lng: Number(station.lng) }, map, icon: stationMarkerIcon(station), title: station.name });
+            marker.addListener("click", () => {
+                selectedStation = station;
+                mapInfoWindow.setContent(`<div><div class="popup-title">${station.name}</div><div style="color:#64748b;font-size:11px;margin-top:4px;">${station.address}</div><div class="popup-status">${station.available}/${station.total} available</div><div style="margin-top:5px;font-size:11px;">${station.power} kW &bull; ₹${station.price}/kWh &bull; ${station.distance} km</div><button class="popup-book" onclick="openStation(${station.id})">View station</button></div>`);
+                mapInfoWindow.open({ map, anchor: marker }); highlightCard(station.id);
+            });
+            markers[station.id] = marker;
+        });
+}
+function distanceBetween(lat1, lng1, lat2, lng2) {
+    const radians = value => value * Math.PI / 180;
+    const dLat = radians(lat2 - lat1), dLng = radians(lng2 - lng1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(radians(lat1)) * Math.cos(radians(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+function updateStationDistances(location) {
+    stations.forEach(station => {
+        if (Number.isFinite(Number(station.lat)) && Number.isFinite(Number(station.lng))) station.distance = Number(distanceBetween(location.lat, location.lng, station.lat, station.lng).toFixed(1));
+    });
+}
+function applyNearbyRadius() {
+    if (!userLocation || !nearbyRadiusKm) { renderStations(); return; }
+    filteredStations = filteredStations.filter(station => station.distance <= nearbyRadiusKm).sort((a, b) => a.distance - b.distance);
+    renderStations();
+}
+function locateUser(silent = false) {
+    if (!navigator.geolocation) { if (!silent) showToast("Not supported", "Geolocation is not supported by this browser."); return; }
+    navigator.geolocation.getCurrentPosition(position => {
+        userLocation = { lat: position.coords.latitude, lng: position.coords.longitude }; updateStationDistances(userLocation);
+        if (userLocationMarker) userLocationMarker.setMap(null); if (userLocationCircle) userLocationCircle.setMap(null);
+        userLocationMarker = new google.maps.Marker({ position: userLocation, map, title: "Your location", zIndex: 10, icon: { path: google.maps.SymbolPath.CIRCLE, fillColor: "#5b9cff", fillOpacity: 1, strokeColor: "#ffffff", strokeWeight: 3, scale: 8 } });
+        userLocationCircle = new google.maps.Circle({ map, center: userLocation, radius: 5000, strokeColor: "#5b9cff", strokeOpacity: .7, strokeWeight: 1, fillColor: "#5b9cff", fillOpacity: .08 });
+        beginNearbySearch(userLocation);
+        filteredStations = stations
+            .filter(station => Number.isFinite(Number(station.lat)) && Number.isFinite(Number(station.lng)))
+            .filter(station => !nearbyRadiusKm || station.distance <= nearbyRadiusKm)
+            .sort((a, b) => a.distance - b.distance);
+        map.panTo(userLocation); map.setZoom(13); renderStations(); scheduleNearbyPlaceSearch(userLocation);
+        if (!silent) showToast("Location found", "Showing charging stations near you.");
+    }, () => { if (!silent) showToast("Location unavailable", "Allow location access or search for an area on the map."); }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
+}
+function setupPlaceSearch() {
+    if (!google.maps.places) return;
+    const autocomplete = new google.maps.places.Autocomplete(searchInput, {
+        componentRestrictions: { country: "in" },
+        fields: ["geometry", "name", "formatted_address"]
+    });
+    autocomplete.addListener("place_changed", () => {
+        citySearchRequestId += 1;
+        const place = autocomplete.getPlace(); if (!place.geometry?.location) return;
+        selectSearchLocation(
+            { lat: place.geometry.location.lat(), lng: place.geometry.location.lng() },
+            place.name || place.formatted_address
+        );
+    });
+
+    // Autocomplete requires selecting a suggestion. Geocode an entered city
+    // on Enter as well, so valid Indian cities never depend on that selection.
+    searchInput.addEventListener("keydown", event => {
+        if (event.key !== "Enter") return;
+        const query = searchInput.value.trim();
+        if (!query) return;
+        event.preventDefault();
+        geocodeIndianCity(query);
+    });
+}
+
+async function geocodeIndianCity(query) {
+    const requestId = ++citySearchRequestId;
+    isPlacesSearching = true;
+    showToast("Searching location", `Finding ${query} in India...`);
+    try {
+        const geocoder = new google.maps.Geocoder();
+        const { results } = await geocoder.geocode({
+            address: query,
+            componentRestrictions: { country: "IN" }
+        });
+        if (requestId !== citySearchRequestId) return;
+        const result = results?.find(item => item.geometry?.location);
+        if (!result) {
+            isPlacesSearching = false;
+            renderStations();
+            showToast("Location not found", "Enter a valid Indian city or select a search suggestion.");
+            return;
+        }
+        selectSearchLocation(
+            { lat: result.geometry.location.lat(), lng: result.geometry.location.lng() },
+            result.formatted_address || query
+        );
+    } catch (error) {
+        if (requestId !== citySearchRequestId) return;
+        isPlacesSearching = false;
+        renderStations();
+        console.warn("City geocoding failed:", error);
+        showToast("Location search unavailable", "Please check your connection and try again.");
+    }
+}
+
+function clearDiscoveredPlaces() {
+    Object.values(discoveredPlaceMarkers).forEach(marker => marker.setMap(null));
+    discoveredPlaceMarkers = {};
+    discoveredPlaces = [];
+}
+
+function beginNearbySearch(location) {
+    nearbySearchRequestId += 1;
+    lastPlacesSearchCenter = null;
+    clearDiscoveredPlaces();
+    isPlacesSearching = true;
+    if (location) updateStationDistances(location);
+}
+function saveMapCenter(place) {
+    if (!map) return;
+    const center = map.getCenter(), location = { lat: center.lat(), lng: center.lng() }, places = getSavedPlaces();
+    places[place] = location; localStorage.setItem("voltmap-saved-places", JSON.stringify(places));
+    if (currentUser) syncToBackend(`/users/${encodeURIComponent(currentUser.email)}/saved-places`, { method: "PUT", body: JSON.stringify({ place, ...location }) });
+    renderSavedPlaces(); showToast(`${place[0].toUpperCase() + place.slice(1)} saved`, "The current map centre was marked for quick access.");
+}
+function renderSavedPlaces() {
+    if (!map) return;
+    Object.values(savedPlaceMarkers).forEach(marker => marker.setMap(null)); savedPlaceMarkers = {};
+    Object.entries(getSavedPlaces()).forEach(([type, location]) => {
+        savedPlaceMarkers[type] = new google.maps.Marker({ position: location, map, title: `${type[0].toUpperCase() + type.slice(1)} (saved place)`, icon: { path: google.maps.SymbolPath.CIRCLE, fillColor: "#5b9cff", fillOpacity: 1, strokeColor: "#ffffff", strokeWeight: 2, scale: 7 } });
+    });
+}
+
+function scheduleNearbyPlaceSearch(center) {
+    window.clearTimeout(placesSearchTimer);
+    placesSearchTimer = window.setTimeout(() => {
+        findNearbyGoogleChargingStations(center).catch(error => {
+            console.warn("Google Places nearby search failed:", error);
+            isPlacesSearching = false;
+            renderStations();
+        });
+    }, 900);
+}
+
+async function findNearbyGoogleChargingStations(requestedCenter) {
+    if (!map?.getCenter || !google.maps.importLibrary) return;
+    const center = requestedCenter || map.getCenter();
+    const searchCenter = typeof center.lat === "function"
+        ? { lat: center.lat(), lng: center.lng() }
+        : { lat: Number(center.lat), lng: Number(center.lng) };
+    if (lastPlacesSearchCenter && distanceBetween(
+        lastPlacesSearchCenter.lat, lastPlacesSearchCenter.lng,
+        searchCenter.lat, searchCenter.lng
+    ) < 0.8) return;
+
+    const requestId = nearbySearchRequestId;
+    const { Place, SearchNearbyRankPreference } = await google.maps.importLibrary("places");
+    // A city change must always query and render only the 25 km area.
+    const radius = Math.min(nearbyRadiusKm || 25, 25) * 1000;
+    const { places = [] } = await Place.searchNearby({
+        fields: ["displayName", "location", "formattedAddress", "googleMapsURI", "businessStatus"],
+        locationRestriction: { center: searchCenter, radius },
+        includedPrimaryTypes: ["electric_vehicle_charging_station"],
+        maxResultCount: 20,
+        rankPreference: SearchNearbyRankPreference.DISTANCE
+    });
+
+    // Do not let a slow result from Bangalore overwrite a newer Delhi/Lucknow search.
+    if (requestId !== nearbySearchRequestId) return;
+
+    clearDiscoveredPlaces();
+    lastPlacesSearchCenter = searchCenter;
+    places.forEach(place => {
+        if (!place.location) return;
+        const lat = typeof place.location.lat === "function" ? place.location.lat() : Number(place.location.lat);
+        const lng = typeof place.location.lng === "function" ? place.location.lng() : Number(place.location.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+        const location = { lat, lng };
+        const distance = Number(distanceBetween(searchCenter.lat, searchCenter.lng, lat, lng).toFixed(1));
+        // The API is location-restricted, and this client-side check keeps the
+        // rendered marker set and the visible count strictly within 25 km.
+        if (distance > 25) return;
+        const duplicatesRegisteredStation = stations.some(station =>
+            Number.isFinite(Number(station.lat)) && Number.isFinite(Number(station.lng)) &&
+            distanceBetween(location.lat, location.lng, Number(station.lat), Number(station.lng)) < 0.08
+        );
+        if (duplicatesRegisteredStation) return;
+        const discoveredStation = {
+            id: place.id || `${location.lat},${location.lng}`,
+            name: place.displayName || "Charging station",
+            address: place.formattedAddress || "Address unavailable",
+            lat: location.lat,
+            lng: location.lng,
+            distance,
+            googleMapsURI: place.googleMapsURI || "",
+            businessStatus: place.businessStatus || ""
+        };
+        discoveredPlaces.push(discoveredStation);
+        const marker = new google.maps.Marker({
+            position: location,
+            map,
+            title: place.displayName || "Google Maps charging station",
+            zIndex: 100,
+            optimized: false,
+            icon: { path: google.maps.SymbolPath.CIRCLE, fillColor: "#5b9cff", fillOpacity: 1, strokeColor: "#ffffff", strokeWeight: 2, scale: 8 }
+        });
+        marker.addListener("click", () => {
+            const directions = place.googleMapsURI
+                ? `<a class="popup-book" style="display:block;text-align:center;text-decoration:none" target="_blank" rel="noopener" href="${place.googleMapsURI}">View in Google Maps</a>`
+                : "";
+            mapInfoWindow.setContent(`<div><div class="popup-title">${place.displayName || "Charging station"}</div><div style="color:#64748b;font-size:11px;margin-top:4px;">${place.formattedAddress || ""}</div><div style="margin-top:7px;font-size:10px;color:#5b9cff;">GOOGLE MAPS LISTING — not a VoltMap bookable station</div>${directions}</div>`);
+            mapInfoWindow.open({ map, anchor: marker });
+        });
+        discoveredPlaceMarkers[discoveredStation.id] = marker;
+    });
+    isPlacesSearching = false;
+    renderStations();
+}
+
+/* =========================================================
+   LIVE LOCATION, VERIFIED INDIA DIRECTORY & ON-MAP ROUTING
+   ========================================================= */
+const DISCOVERY_CITIES = ["Delhi", "Lucknow", "Hyderabad", "Bhopal", "Kanpur", "Noida", "Bengaluru", "Mumbai", "Chennai", "Pune", "Kolkata", "Ahmedabad", "Jaipur", "Chandigarh", "Nagpur"];
+let locationWatchId = null;
+let directionsRenderer = null;
+let directionsService = null;
+let activeRouteStationId = null;
+let routePolylines = [];
+
+function normaliseDirectoryStation(record) {
+    return {
+        ...record, chargerType: record.connectors?.[0] || "Connector unverified", connector: (record.connectors || ["Unverified"]).join(", "),
+        power: record.power || "Unverified", price: "—", rating: "—", reviews: 0, open: false,
+        amenities: [], favorite: false, total: 0, available: 0
+    };
+}
+async function loadVerifiedIndiaStations() {
+    const existing = new Set(stations.map(station => String(station.id)));
+    const responses = await Promise.allSettled(DISCOVERY_CITIES.map(city =>
+        apiRequest(`/api/stations/discover?city=${encodeURIComponent(city)}`)
+    ));
+    let added = 0;
+    responses.forEach(result => {
+        if (result.status !== "fulfilled" || !Array.isArray(result.value?.data)) return;
+        result.value.data.forEach(record => {
+            if (!existing.has(String(record.id))) { stations.push(normaliseDirectoryStation(record)); existing.add(String(record.id)); added += 1; }
+        });
+    });
+    if (userLocation) updateStationDistances(userLocation);
+    filteredStations = [...stations];
+    renderStations();
+    if (!added) console.info("Verified station directory is unavailable or has no additional records.");
+}
+
+function updateLiveLocation(position, silent = false) {
+    const next = { lat: position.coords.latitude, lng: position.coords.longitude };
+    const movedKm = userLocation ? distanceBetween(userLocation.lat, userLocation.lng, next.lat, next.lng) : Infinity;
+    userLocation = next;
+    updateStationDistances(userLocation);
+    if (!userLocationMarker) {
+        userLocationMarker = new google.maps.Marker({ position: userLocation, map, title: "Your current location", zIndex: 1000,
+            icon: { path: google.maps.SymbolPath.CIRCLE, fillColor: "#2563eb", fillOpacity: 1, strokeColor: "#ffffff", strokeWeight: 3, scale: 8 } });
+        userLocationCircle = new google.maps.Circle({ map, center: userLocation, radius: position.coords.accuracy || 50, strokeColor: "#2563eb", strokeOpacity: .6, strokeWeight: 1, fillColor: "#2563eb", fillOpacity: .08 });
+    } else { userLocationMarker.setPosition(userLocation); userLocationCircle.setCenter(userLocation); userLocationCircle.setRadius(position.coords.accuracy || 50); }
+    if (activeRouteStationId && movedKm >= 0.1) renderRoute(activeRouteStationId, document.querySelector("[data-route-mode].active")?.dataset.routeMode || "fastest");
+    filteredStations = [...stations].sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
+    renderStations();
+    if (!silent) { map.panTo(userLocation); map.setZoom(13); showToast("Location found", "Live location tracking is active. Stations are sorted by distance."); }
+}
+function locateUser(silent = false) {
+    if (!navigator.geolocation) { if (!silent) showToast("Not supported", "Geolocation is not supported by this browser."); return; }
+    navigator.geolocation.getCurrentPosition(position => {
+        updateLiveLocation(position, silent);
+        if (locationWatchId === null) locationWatchId = navigator.geolocation.watchPosition(position => updateLiveLocation(position, true), () => {}, { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
+    }, error => { if (!silent) showToast("Location unavailable", error.code === error.PERMISSION_DENIED ? "Location permission was denied. Enable it to use nearby stations and navigation." : "Unable to determine your location. Please try again."); }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 10000 });
+}
+function routeSummary(route, mode) {
+    const distance = route.localizedValues?.distance?.text || `${(Number(route.distanceMeters || 0) / 1000).toFixed(1)} km`;
+    const duration = route.localizedValues?.duration?.text || `${Math.max(1, Math.round(Number(route.durationMillis || 0) / 60000))} min`;
+    return `${mode === "fastest" ? "Fastest" : "Shortest"}: ${distance} · ${duration}`;
+}
+async function renderRoute(stationId, mode) {
+    const station = stations.find(item => String(item.id) === String(stationId));
+    if (!station || !userLocation || !window.google?.maps) { showToast("Location required", "Allow location access before starting navigation."); return; }
+    document.querySelectorAll("[data-route-mode]").forEach(button => button.classList.toggle("active", button.dataset.routeMode === mode));
+    activeRouteStationId = stationId;
+    try {
+        const { Route } = await google.maps.importLibrary("routes");
+        const { routes = [] } = await Route.computeRoutes({
+            origin: userLocation, destination: { lat: Number(station.lat), lng: Number(station.lng) },
+            travelMode: "DRIVING", computeAlternativeRoutes: true,
+            routingPreference: mode === "fastest" ? "TRAFFIC_AWARE" : "TRAFFIC_UNAWARE",
+            fields: ["path", "distanceMeters", "durationMillis", "localizedValues", "legs"]
+        });
+        if (!routes.length) { showToast("Route unavailable", "No drivable route was found for this station."); return; }
+        const selectedRoute = routes.reduce((best, route) => mode === "shortest"
+            ? (Number(route.distanceMeters) < Number(best.distanceMeters) ? route : best)
+            : (Number(route.durationMillis) < Number(best.durationMillis) ? route : best));
+        routePolylines.forEach(polyline => polyline.setMap(null));
+        routePolylines = selectedRoute.createPolylines();
+        routePolylines.forEach(polyline => { polyline.setOptions({ strokeColor: "#2563eb", strokeWeight: 6 }); polyline.setMap(map); });
+        if (selectedRoute.path?.length) {
+            const bounds = new google.maps.LatLngBounds();
+            selectedRoute.path.forEach(point => bounds.extend(point));
+            map.fitBounds(bounds);
+        }
+        const panel = document.getElementById("routeDirections");
+        const steps = selectedRoute.legs?.flatMap(leg => leg.steps || []).map(step => step.navigationInstruction?.instructions || step.instructions).filter(Boolean) || [];
+        if (panel) panel.innerHTML = `<strong>${routeSummary(selectedRoute, mode)}</strong>${steps.length ? `<ol>${steps.map(step => `<li>${step}</li>`).join("")}</ol>` : ""}`;
+    } catch (error) {
+        console.error("Routes API error:", error);
+        showToast("Route unavailable", "Enable Routes API and billing for this Google Maps project, then try again.");
+    }
+}
+function getDirections(id) {
+    if (!userLocation) { locateUser(); showToast("Location required", "Allow location access, then choose a route."); return; }
+    const station = stations.find(item => String(item.id) === String(id));
+    if (!station) return;
+    const controls = document.getElementById("routeControls");
+    if (controls) controls.style.display = "block";
+    renderRoute(id, "fastest");
+}
+function openGoogleNavigation(id) {
+    const station = stations.find(item => String(item.id) === String(id));
+    if (!station || !Number.isFinite(Number(station.lat)) || !Number.isFinite(Number(station.lng))) {
+        showToast("Navigation unavailable", "This station does not have valid map coordinates.");
+        return;
+    }
+    if (!navigator.geolocation) {
+        showToast("Location unavailable", "Geolocation is not supported by this browser. Enable location services to navigate.");
+        return;
+    }
+    // Open the tab from the click event so desktop and mobile popup blockers
+    // permit it; it is redirected only after real GPS coordinates are received.
+    const navigationWindow = window.open("about:blank", "_blank");
+    navigator.geolocation.getCurrentPosition(position => {
+        const origin = `${position.coords.latitude},${position.coords.longitude}`;
+        const destination = `${Number(station.lat)},${Number(station.lng)}`;
+        const url = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destination)}&travelmode=driving`;
+        if (navigationWindow) navigationWindow.location.replace(url);
+        else window.open(url, "_blank");
+    }, error => {
+        navigationWindow?.close();
+        const message = error.code === error.PERMISSION_DENIED
+            ? "Location permission was denied. Enable it in your browser, then try navigation again."
+            : "Your GPS location is unavailable. Check location services and try again.";
+        showToast("Location unavailable", message);
+    }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+}
+document.addEventListener("DOMContentLoaded", () => { loadVerifiedIndiaStations().catch(error => console.warn("Verified station loading failed:", error)); });

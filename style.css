@@ -804,29 +804,32 @@ body.light .topbar {
 
 #map.light-map { background: #e8eef1; }
 
-#map:not(.light-map) .leaflet-tile-pane {
-    filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9) saturate(0.9);
-}
-
-.leaflet-control-zoom {
-    display: none;
-}
-
-.leaflet-popup-content-wrapper {
-    background: var(--card);
-    color: var(--text);
-
+.map-radius-control {
+    position: absolute;
+    top: 88px;
+    left: 20px;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: 9px;
+    background: rgba(13, 19, 26, .92);
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
 }
 
-.leaflet-popup-tip {
-    background: var(--card);
+.map-radius-control select {
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
 }
 
-.leaflet-popup-content {
-    margin: 14px;
-}
+body.light .map-radius-control { background: rgba(255,255,255,.92); }
 
 .popup-title {
     font-family: var(--font-display);
@@ -959,6 +962,10 @@ body.light .map-legend {
 
 .legend-dot.full {
     background: var(--red);
+}
+
+.legend-dot.google-place {
+    background: #5b9cff;
 }
 
 .map-summary {

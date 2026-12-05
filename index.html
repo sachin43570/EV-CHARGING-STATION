@@ -4,11 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>VoltMap — Smart EV Charging</title>
-    <!-- Leaflet -->
-    <link
-        rel="stylesheet"
-        href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-    />
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -140,6 +135,15 @@
         <!-- ================= MAP AREA ================= -->
         <section class="map-area">
             <div id="map"></div>
+            <div class="map-radius-control">
+                <label for="nearbyRadius">Nearby</label>
+                <select id="nearbyRadius" aria-label="Nearby station radius">
+                    <option value="0">All stations</option>
+                    <option value="5">Within 5 km</option>
+                    <option value="10">Within 10 km</option>
+                    <option value="25" selected>Within 25 km</option>
+                </select>
+            </div>
             <!-- MAP CONTROLS -->
             <div class="map-controls">
                 <button id="mapLocationBtn" title="My location" type="button">
@@ -177,6 +181,10 @@
                 <div>
                     <span class="legend-dot full"></span>
                     Full
+                </div>
+                <div>
+                    <span class="legend-dot google-place"></span>
+                    Google listing
                 </div>
             </div>
             <!-- MAP SUMMARY -->
@@ -560,8 +568,6 @@
         </div>
     </div>
 </div>
-<!-- Leaflet -->
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <!-- Socket.io -->
 <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
 <script src="app.js"></script>
